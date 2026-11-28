@@ -40,6 +40,8 @@ from ._C import (
     # FP8-FP4 GEMMs (accept any FP8/FP4 operand combination)
     fp8_fp4_gemm_nt, fp8_fp4_gemm_nn,
     fp8_fp4_gemm_tn, fp8_fp4_gemm_tt,
+    # MXFP8 GEMM on 1 SM (teaching kernel)
+    mxfp8_gemm_1sm_nt,
     m_grouped_fp8_fp4_gemm_nt_contiguous,
     m_grouped_fp8_fp4_gemm_nn_contiguous,
     m_grouped_fp8_fp4_gemm_nt_masked,

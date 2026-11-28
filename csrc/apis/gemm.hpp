@@ -6,6 +6,7 @@
 #include "../jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp"
 #include "../jit_kernels/impls/sm90_bf16_gemm.hpp"
 #include "../jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp"
+#include "../jit_kernels/impls/sm100_mxfp8_gemm_1sm.hpp"
 #include "../jit_kernels/impls/sm100_bf16_gemm.hpp"
 
 #include "../jit_kernels/impls/smxx_cublaslt.hpp"
@@ -179,6 +180,49 @@ static void fp8_fp4_gemm_tt(const std::pair<torch::Tensor, torch::Tensor>& a,
                             const std::shared_ptr<EpilogueClass>& epilogue_class) {
     fp8_fp4_gemm_nt({a.first.transpose(0, 1), a.second.transpose(0, 1)}, b,
                     d, c, recipe, recipe_a, recipe_b, compiled_dims, disable_ue8m0_cast, alpha, epilogue_class);
+}
+
+// A teaching kernel: dense MXFP8 GEMM on a single SM, `D = A @ B.T`.
+// A/B are FP8 E4M3, K-major, with one UE8M0 scale per 32 elements of K (recipe `(1, 32)` for both operands).
+// SFs may be given as `float32` power-of-two values (transformed on the fly), or pre-transformed packed `int32`.
+// Only SM100, BF16 output, K % 128 == 0, N % 8 == 0. See `sm100_mxfp8_gemm_1sm.cuh`.
+static void mxfp8_gemm_1sm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
+                              const std::pair<torch::Tensor, torch::Tensor>& b,
+                              const torch::Tensor& d,
+                              const std::string& compiled_dims) {
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 10 and "The MXFP8 1SM GEMM requires SM100");
+
+    // Operands must be K-major FP8 E4M3 `[M, K] @ [N, K].T`, the output a row-major BF16 `[M, N]`
+    DG_HOST_ASSERT(a.first.scalar_type() == torch::kFloat8_e4m3fn and b.first.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(get_major_type_ab(a.first) == cute::UMMA::Major::K);
+    DG_HOST_ASSERT(get_major_type_ab(b.first) == cute::UMMA::Major::K);
+    check_major_type_cd(d);
+    DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+
+    const auto [m , k ] = get_shape<2>(a.first);
+    const auto [n , k_] = get_shape<2>(b.first);
+    const auto [m_, n_] = get_shape<2>(d);
+    DG_HOST_ASSERT(m == m_ and n == n_ and k == k_);
+
+    // Kernel limitations (kept simple on purpose)
+    DG_HOST_ASSERT(k % 128 == 0 and "K must be a multiple of the block K (128)");
+    DG_HOST_ASSERT(n % 8 == 0 and d.stride(-2) % 8 == 0 and "The epilogue stores 16-byte vectors");
+    DG_HOST_ASSERT(reinterpret_cast<std::uintptr_t>(d.data_ptr()) % 16 == 0);
+
+    // Early return for trivial cases
+    if (early_return(m, n, k, d, std::nullopt))
+        return;
+
+    // Transform SFA and SFB into the compute-required layout: packed UE8M0, TMA-aligned, MN-major
+    std::optional<std::tuple<int, int, int>> recipe = std::nullopt;
+    const auto [sfa, sfb, gran_k_a, gran_k_b] = layout::transform_sf_pair_into_required_layout(
+        a.second, b.second, m, n, k, recipe,
+        std::make_optional(std::make_tuple(1, 32)), std::make_optional(std::make_tuple(1, 32)),
+        std::nullopt, std::nullopt, false);
+    DG_HOST_ASSERT(sfa.scalar_type() == torch::kInt and sfb.scalar_type() == torch::kInt);
+    DG_HOST_ASSERT(gran_k_a == 32 and gran_k_b == 32);
+
+    sm100_mxfp8_gemm_1sm(a.first, sfa, b.first, sfb, d, m, n, k, compiled_dims);
 }
 
 static void m_grouped_fp8_fp4_gemm_nt_contiguous(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -921,6 +965,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("compiled_dims") = "mn",
           py::arg("use_psum_layout") = false,
           py::arg("epilogue") = nullptr);
+
+    // MXFP8 teaching kernel (1 SM)
+    m.def("mxfp8_gemm_1sm_nt", &mxfp8_gemm_1sm_nt,
+          py::arg("a"), py::arg("b"), py::arg("d"),
+          py::arg("compiled_dims") = "nk");
 
     // FP4 and FP8 GEMM alias names
     m.attr("fp4_gemm_nt") = m.attr("fp8_fp4_gemm_nt");
