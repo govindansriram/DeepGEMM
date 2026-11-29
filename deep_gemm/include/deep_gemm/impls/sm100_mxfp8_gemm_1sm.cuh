@@ -59,6 +59,7 @@
 //   the byte through `sf_id` (see `make_runtime_instr_desc_with_sf_id`).
 // =====================================================================================================
 
+// Scales come in MN major not K major for easier TMA loads
 // Add group_k_tiles 
 
 #include <cuda_bf16.h>
@@ -124,6 +125,17 @@ sm100_mxfp8_gemm_1sm_impl(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
 
     // Tensor memory columns
     constexpr uint32_t kNumAccumTmemCols = kUmmaN;
+
+    // A: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma-scale-factor-a-layout-1x
+    // B: https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma-scale-factor-b-layout-1x
+
+    // How to read the layout map. Every column is one 32bit column in TMEM. Scale factors are 8 bit so we can fit
+    // at most 4 scales per column. All Scale factors in a single column per lane are consecutive, i.e are scales for
+    // consecutive values in smem. Scale factors rows do not span the 128 lanes of TMEM instead all 128 rows are reprented
+    // in 32 row pairs, I.E the stride between columns is 32 rows, while the stride between rows is 1. This gets replicated
+    // across TMEM when copying from SMEM. When reading layouts different colors signal what one UMMA will read when its 
+    // its processing scale data.
+
     constexpr uint32_t kNumSFATmemCols = kSFBlockM / 32;
     constexpr uint32_t kNumSFBTmemCols = kSFBlockN / 32;
     constexpr uint32_t kTmemStartColOfSFA = kNumAccumTmemCols;
