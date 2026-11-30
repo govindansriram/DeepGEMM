@@ -304,31 +304,85 @@ sm100_mxfp8_gemm_1sm_impl(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
             __syncwarp();
         }
     } else if (warp_idx == 2) {
-        // ======== Scale transposer ========
-        // The UTCCP instruction reads 128 consecutive 32-bit scales as a (4 x 32) block with a transposed order,
-        // while TMA brought them in row order. Transpose each 128-scale group in place:
-        //   before: element `i * 32 + lane` is at `i * 32 + lane`    (i in [0, 4))
-        //   after:  element `i * 32 + lane` is at `lane * 4 + i`
-        auto utccp_required_smem_warp_transpose = [&](const uint32_t* smem_ptr) {
-            DG_STATIC_ASSERT(kNumUTCCPAlignedElems == 128, "Invalid aligned elements");
-            uint32_t values[4];
+
+        auto sfa_ptr = cute::make_smem_ptr(&smem.sfa[0][0]);
+        auto sfb_ptr = cute::make_smem_ptr(&smem.sfb[0][0]);
+
+        cute::Tensor pre_t_sfa_tensor = cute::make_tensor(
+            sfa_ptr,
+            cute::make_layout(
+                make_shape(cute::Int<kNumStages>(), cute::Int<kSFBlockM>(), cute::_1{}), cute::LayoutRight{}
+            )
+        );
+
+        cute::Tensor pre_t_sfb_tensor = cute::make_tensor(
+            sfb_ptr,
+            cute::make_layout(
+                make_shape(cute::Int<kNumStages>(), cute::Int<kSFBlockN>(), cute::_1{}), cute::LayoutRight{}
+            )
+        );
+
+        cute::Tensor post_t_sfa_tensor = cute::make_tensor(
+            sfa_ptr,
+            cute::make_layout(
+                make_shape(cute::Int<kNumStages>(), cute::Int<32>(), cute::Int<kSFBlockM / 32>()), cute::LayoutRight{}
+            )
+        );
+
+        // The smem layout in which data will be copied to TMEM
+        // Tiles of 32x4 matrices stacked across columns
+        cute::Tensor post_t_sfb_tensor = cute::make_tensor(
+            sfb_ptr,
+            cute::make_layout(
+                cute::make_shape(cute::Int<kNumStages>{}, cute::Int<32>{},
+                                 cute::make_shape(cute::Int<kNumUTCCPAlignedElems / 32>{},
+                                                  cute::Int<kSFBlockN / kNumUTCCPAlignedElems>{})),
+                cute::make_stride(cute::Int<kSFBlockN>{}, cute::Int<kNumUTCCPAlignedElems / 32>{},
+                                  cute::make_stride(cute::Int<1>{}, cute::Int<kNumUTCCPAlignedElems>{}))
+            )
+        );
+
+        // NOTES: `cute::Tensor x = ...` only deduces from another tensor, shapes and layouts are plain `auto`
+        using cute::_;
+        constexpr auto pre_tiler = cute::make_shape(cute::Int<kNumUTCCPAlignedElems>{}, cute::Int<kSFBlockK>{});
+        constexpr auto post_tiler = cute::make_shape(cute::Int<32>{}, cute::Int<kNumUTCCPAlignedElems / 32>{});
+        constexpr auto tv_layout = cute::make_layout(cute::make_shape(cute::Int<32>{}, cute::Int<1>{}));
+
+        // Transposes, in place, every 128-scale group of the current stage for one operand. `pre_tensor` is the TMA
+        // row order view and `post_tensor` the UTCCP order view of the same words, both indexed as (stage, ...)
+        auto transpose_groups = [&](const auto& pre_tensor, const auto& post_tensor) {
+            cute::Tensor pre_tile = pre_tensor(stage_idx, _, _);
+            cute::Tensor post_tile = post_tensor(stage_idx, _, _);
+
+            // Slice into 128-scale groups: pre (128, 1, groups), post (32 lanes, 4 columns, groups)
+            cute::Tensor pre_sliced = cute::local_tile(pre_tile, pre_tiler, cute::make_coord(_, 0));
+            cute::Tensor post_sliced = cute::local_tile(post_tile, post_tiler, cute::make_coord(0, _));
+
+            // One iteration per 128-row group (the last mode of the slices): 1 for SFA, `kSFBlockN / 128` for SFB
             #pragma unroll
-            for (uint32_t i = 0; i < 4; ++ i)
-                values[i] = ptx::ld_shared(smem_ptr + i * 32 + lane_idx);
-            __syncwarp();
-            ptx::st_shared(smem_ptr + lane_idx * 4, values[0], values[1], values[2], values[3]);
+            for (uint32_t group_idx = 0; group_idx < cute::size<2>(pre_sliced); ++ group_idx) {
+                // NOTES: `local_tile` flattens its result to (tile modes..., `_` modes), so the group is the last mode
+                cute::Tensor pre_group = pre_sliced(_, _, group_idx);      // (128, 1): scales in TMA row order
+                cute::Tensor post_group = post_sliced(_, _, group_idx);    // (32 lanes, 4 columns) in UTCCP order
+
+                // Each lane's share. pre: elements `lane + 32 * i`, post: coordinates `(lane, i)` = word `4 * lane + i`
+                cute::Tensor pre_thr = cute::local_partition(pre_group, tv_layout, lane_idx);
+                cute::Tensor post_thr = cute::local_partition(post_group, tv_layout, lane_idx);
+
+                // `pre` and `post` alias the same words, so stage through registers:
+                // every lane reads, the warp syncs, then every lane writes
+                cute::Tensor frag = cute::make_fragment_like(post_thr);
+                cute::copy(pre_thr, frag);
+                __syncwarp();
+                cute::copy(frag, post_thr);
+            }
         };
 
         for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-            // Wait the scales' TMA arrival
             smem.sf_full_barriers[stage_idx].wait(phase);
 
-            #pragma unroll
-            for (uint32_t i = 0; i < kSFBlockM / kNumUTCCPAlignedElems; ++ i)
-                utccp_required_smem_warp_transpose(smem.sfa[stage_idx] + i * kNumUTCCPAlignedElems);
-            #pragma unroll
-            for (uint32_t i = 0; i < kSFBlockN / kNumUTCCPAlignedElems; ++ i)
-                utccp_required_smem_warp_transpose(smem.sfb[stage_idx] + i * kNumUTCCPAlignedElems);
+            transpose_groups(pre_t_sfa_tensor, post_t_sfa_tensor);    // SFA: one group (`kBlockM` is 128)
+            transpose_groups(pre_t_sfb_tensor, post_t_sfb_tensor);    // SFB: one or two groups, depending on `kSFBlockN`
 
             // Make the generic-proxy shared memory writes visible to the async proxy (UTCCP) before signalling
             cutlass::arch::fence_view_async_shared();
@@ -344,36 +398,40 @@ sm100_mxfp8_gemm_1sm_impl(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
 
         const uint32_t row_idx = m_block_idx * kBlockM + epilogue_warp_idx * 32 + lane_idx;
         constexpr uint32_t kNumElemsPerLoad = 32;
+
+        // D as a (rows, columns) tensor of bf16. `ld_d` is a multiple of 8, so every 8-element vector is 16-byte aligned
+        cute::Tensor mD = cute::make_tensor(cute::make_gmem_ptr(gmem_d), cute::make_shape(shape_m, shape_n),
+                                            cute::make_stride(static_cast<uint64_t>(ld_d), cute::Int<1>{}));
+
         #pragma unroll
         for (uint32_t col = 0; col < kBlockN; col += kNumElemsPerLoad) {
-            // Load 32 consecutive fp32 accumulators of this thread's row
-            uint32_t values[kNumElemsPerLoad];
+            // Load 32 consecutive fp32 accumulators of this thread's row, into a register fragment
+            cute::Tensor values = cute::make_tensor<uint32_t>(cute::Int<kNumElemsPerLoad>{});
             [&]<size_t... Is>(cute::index_sequence<Is...>) {
-                cute::SM100_TMEM_LOAD_32dp32b32x::copy(tmem_base + col, values[Is]...);
+                cute::SM100_TMEM_LOAD_32dp32b32x::copy(tmem_base + col, values(Is)...);
             }(cute::make_index_sequence<kNumElemsPerLoad>{});
             cutlass::arch::fence_view_async_tmem_load();
 
-            // Convert to bf16 and pack: 32 values -> 16 words -> 4 x 16 bytes
-            uint32_t packed[kNumElemsPerLoad / 2];
+            // Convert to bf16: 32 fp32 values -> 32 bf16 values, two at a time
+            cute::Tensor acc = cute::recast<float>(values);                                  // same registers, as fp32
+            cute::Tensor out = cute::make_tensor<cutlass::bfloat16_t>(cute::Int<kNumElemsPerLoad>{});
+            cute::Tensor out_pairs = cute::recast<__nv_bfloat162>(out);
             #pragma unroll
-            for (uint32_t i = 0; i < kNumElemsPerLoad / 2; ++ i) {
-                const auto bf16x2 = __floats2bfloat162_rn(__uint_as_float(values[2 * i]), __uint_as_float(values[2 * i + 1]));
-                packed[i] = *reinterpret_cast<const uint32_t*>(&bf16x2);
-            }
+            for (uint32_t i = 0; i < kNumElemsPerLoad / 2; ++ i)
+                out_pairs(i) = __floats2bfloat162_rn(acc(2 * i), acc(2 * i + 1));
 
-            // Direct global stores: each thread writes its own row, as 16-byte vectors of 8 bf16 values.
-            // Simple, but not coalesced across the warp (a TMA-store epilogue through swizzled shared memory
-            // is the natural next step).
-            // NOTES: the bound is checked per vector, not per 32-column load, because `shape_n` is only
-            //        required to be a multiple of 8. The host guarantees that a vector is either fully in or out
-            if (row_idx < shape_m) {
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumElemsPerLoad / 8; ++ i) {
-                    const uint32_t col_idx = n_block_idx * kBlockN + col + i * 8;
-                    if (col_idx < shape_n) {
-                        auto* vec_ptr = reinterpret_cast<uint4*>(gmem_d + static_cast<uint64_t>(row_idx) * ld_d + col_idx);
-                        *vec_ptr = make_uint4(packed[4 * i], packed[4 * i + 1], packed[4 * i + 2], packed[4 * i + 3]);
-                    }
+            cute::Tensor gD = cute::local_tile(mD(row_idx, cute::_), cute::Int<kNumElemsPerLoad>{},
+                                               (n_block_idx * kBlockN + col) / kNumElemsPerLoad);
+
+
+            cute::Tensor gD_vecs = cute::zipped_divide(gD, cute::Int<8>{});                  // ((8), 4): mode 0 is one vector
+            cute::Tensor rD_vecs = cute::zipped_divide(out, cute::Int<8>{});
+            #pragma unroll
+            for (uint32_t i = 0; i < cute::size<1>(gD_vecs); ++ i) {
+                if (row_idx < shape_m and n_block_idx * kBlockN + col + i * 8 < shape_n) {
+                    cute::Tensor src_vec = rD_vecs(cute::_, i);
+                    cute::Tensor dst_vec = gD_vecs(cute::_, i);
+                    cute::copy_aligned(src_vec, dst_vec);                                    // CuTe picks the vector width
                 }
             }
         }
