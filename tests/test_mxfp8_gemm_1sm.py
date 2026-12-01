@@ -17,15 +17,18 @@ def quantize_mxfp8(x: torch.Tensor):
     return per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32)
 
 
-def make_varied_input(rows: int, k: int) -> torch.Tensor:
-    # Plain `torch.randn` produces the same UE8M0 scale (`2^-7`) for >91% of 32-element blocks.
-    # Combine a wide per-row power-of-two scale (catches row-mapping / transpose / 2nd-SFB-group bugs
-    # with no K-axis cancellation) with a moderate per-K-group scale (varies all 4 `sf_id` bytes and
-    # K-blocks without large terms drowning out small ones in FP32 accumulation).
+def make_random_mxfp8(rows: int, k: int):
+    # Generate E4M3 data and independent power-of-two (UE8M0) scales directly.
+    # Quantizing plain `torch.randn` with `gran_k=32` collapses >91% of blocks to the same
+    # scale (`2^-7`), muting transpose / `sf_id` / UTCCP bugs. Combining a wide per-row exponent
+    # (`2^-5..2^5`, zero K-axis cancellation) with a moderate per-K-group exponent (`2^-2..2^2`,
+    # varies all 4 `sf_id` bytes and K-blocks without large terms drowning out small ones in FP32)
+    # exercises varied scales across every shape.
+    data = torch.randn((rows, k), device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
     row_exp = torch.randint(-5, 6, (rows, 1), device='cuda')
     k_exp = torch.randint(-2, 3, (rows, k // 32), device='cuda')
-    scales = torch.exp2((row_exp + k_exp).float()).repeat_interleave(32, dim=1)
-    return (torch.randn((rows, k), device='cuda', dtype=torch.float32) * scales).to(torch.bfloat16)
+    sf = torch.exp2((row_exp + k_exp).float())
+    return data, sf
 
 
 def reference(a, b):
@@ -86,9 +89,7 @@ def test_correctness() -> None:
     for block_n in (128, 64, 256):
         os.environ['DG_MXFP8_1SM_BLOCK_N'] = str(block_n)
         for m, n, k in shapes:
-            a = make_varied_input(m, k)
-            b = make_varied_input(n, k)
-            a_q, b_q = quantize_mxfp8(a), quantize_mxfp8(b)
+            a_q, b_q = make_random_mxfp8(m, k), make_random_mxfp8(n, k)
 
             # Poison `d` with NaN so any skipped epilogue store is caught immediately
             d = torch.full((m, n), float('nan'), device='cuda', dtype=torch.bfloat16)
@@ -100,12 +101,10 @@ def test_correctness() -> None:
 
 
 def test_scale_layout() -> None:
-    # Direct scale tests (bypassing `quantize_mxfp8`):
-    #   A) Exact 1.0 FP8 payload with prime-patterned UE8M0 scales isolating each `sf_id` (0..3) and a
-    #      ring-buffer-wrapped K-block; output is an exact power of two -> bitwise-equal check.
-    #   B) Independent random FP8 data + independent random UE8M0 scales across all tile widths.
-    print('Testing MXFP8 1SM GEMM scale layout (sf_id, transpose, UTCCP, independent scales):')
-    torch.manual_seed(2)
+    # Deterministic scale isolation: exact 1.0 FP8 payload in one K-group at a time with
+    # prime-patterned UE8M0 scales across every row, col, `sf_id` (0..3), and a ring-buffer-wrapped
+    # K-block. Every output is an exact power of two -> bitwise-equal check.
+    print('Testing MXFP8 1SM GEMM scale layout (sf_id, transpose, UTCCP, wraparound):')
     # m=160 (>128), n=280 (>256 -> hits 2nd 128-row SFB group for block_n=256, plus partial N),
     # k=1280 (10 k-blocks -> wraps `num_stages` for block_n=64/128/256).
     m, n, k = 160, 280, 1280
@@ -129,17 +128,7 @@ def test_scale_layout() -> None:
                 deep_gemm.mxfp8_gemm_1sm_nt((a_mask, sfa), (b_ones, sfb), d)
                 ref = reference((a_mask, sfa), (b_ones, sfb))
                 assert_bitwise_equal(d, ref, f'scale isolation {block_n=}, k_group={g}')
-
-            a_fp8 = torch.randn((m, k), device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
-            b_fp8 = torch.randn((n, k), device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
-            rand_sfa = torch.exp2((torch.randint(-5, 6, (m, 1), device='cuda') +
-                                   torch.randint(-2, 3, (m, num_groups), device='cuda')).float())
-            rand_sfb = torch.exp2((torch.randint(-5, 6, (n, 1), device='cuda') +
-                                   torch.randint(-2, 3, (n, num_groups), device='cuda')).float())
-            d = torch.full((m, n), float('nan'), device='cuda', dtype=torch.bfloat16)
-            deep_gemm.mxfp8_gemm_1sm_nt((a_fp8, rand_sfa), (b_fp8, rand_sfb), d)
-            diff, max_ratio = check_output(d, (a_fp8, rand_sfa), (b_fp8, rand_sfb), f'independent scales {block_n=}')
-            print(f' > {block_n=:3}: sf_id/wrap bitwise OK; independent scales diff={diff:.2e}, max_err/tol={max_ratio:.3f}')
+            print(f' > {block_n=:3}: sf_id/wrap bitwise OK')
     finally:
         if prev is None:
             os.environ.pop('DG_MXFP8_1SM_BLOCK_N', None)
